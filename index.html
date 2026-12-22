@@ -1,0 +1,535 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>CodeAlpha Task 2: Detecting Data Leaks Using SQL Injection</title>
+<meta name="claude:search" content="Interactive project page about protecting a cloud app from SQL injection data leaks. Includes an attack versus defence demo, AES-256 encryption demo, capability code demo and the Python source code.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="color-scheme" content="light dark">
+<style>:root{--bg:#fff;--fg:#1c1b1a;--mut:#666;--card:#f5f4f1;--bd:#dcd9d2;--ac:#2f5fd0;--ok:#1b7f3b;--no:#b3261e;--wn:#9a6700}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1b1a19;--fg:#ecebe8;--mut:#a09d96;--card:#262523;--bd:#3a3835;--ac:#8fb0ff;--ok:#5dd382;--no:#ff8a80;--wn:#e6b54a}}
+:root[data-theme="dark"]{--bg:#1b1a19;--fg:#ecebe8;--mut:#a09d96;--card:#262523;--bd:#3a3835;--ac:#8fb0ff;--ok:#5dd382;--no:#ff8a80;--wn:#e6b54a}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0 auto;max-width:860px;padding:18px;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+h1{font-size:1.6rem;margin:.2em 0}h2{font-size:1.2rem;margin:1.6em 0 .5em}.mut{color:var(--mut)}
+.tag{display:inline-block;background:var(--card);border:1px solid var(--bd);border-radius:99px;padding:2px 10px;font-size:.8rem;margin:2px 4px 2px 0}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin:12px 0}
+input,select,textarea{width:100%;padding:10px;margin:4px 0 8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+button{padding:9px 14px;margin:3px 4px 3px 0;border:0;border-radius:8px;background:var(--ac);color:#fff;font:inherit;cursor:pointer}
+button.alt{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+.ok{color:var(--ok)}.no{color:var(--no)}.wn{color:var(--wn)}
+.sc{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{border-bottom:1px solid var(--bd);padding:6px 8px;text-align:left;white-space:nowrap}
+pre{margin:0;padding:12px;overflow-x:auto;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--bg);border-radius:8px}
+details{border:1px solid var(--bd);border-radius:10px;margin:8px 0;background:var(--card)}summary{padding:10px 12px;cursor:pointer;font-weight:600}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:640px){.grid{grid-template-columns:1fr}}
+code.i{background:var(--card);padding:1px 5px;border-radius:4px}</style></head><body>
+<span class="tag">CodeAlpha</span><span class="tag">Cloud Computing</span><span class="tag">Task 2</span>
+<h1>Detecting Data Leaks Using SQL Injection</h1>
+<p class="mut">A cloud system that protects user data from SQL injection with a <b>double-layer protocol</b>, <b>AES-256-GCM</b> encryption and a <b>capability-code</b> mechanism. Runs on a small server (Flask + SQLite).</p>
+<div class="card"><b>Architecture</b><br>Client → <b>Layer 1</b>: input firewall (allow-lists, SQLi pattern detection, lockout, audit log) → <b>Layer 2</b>: capability-gated database (only named prepared statements, signed expiring scoped code, bound parameters, no raw SQL) → AES-256-GCM encrypted storage.</div>
+<h2>Demo 1: SQL injection attack vs defence</h2>
+<div class="card"><input id="u" value="admin' OR '1'='1" placeholder="Username"><input id="pw" value="anything" placeholder="Password">
+<button class="alt" onclick="setp(&quot;admin' OR '1'='1&quot;)">OR 1=1</button><button class="alt" onclick="setp(&quot;admin'--&quot;)">comment trick</button><button class="alt" onclick="setp(&quot;x' UNION SELECT * FROM users--&quot;)">UNION</button><button class="alt" onclick="setp('admin')">normal</button><br><button onclick="attack()">Run login</button>
+<div class="grid"><div><b class="no">Vulnerable code</b><pre id="v"></pre></div><div><b class="ok">This project</b><pre id="s"></pre></div></div></div>
+<h2>Demo 2: AES-256-GCM encryption</h2>
+<div class="card"><input id="pt" value="alice@corp.in" placeholder="Sensitive data"><button onclick="enc()">Encrypt</button><button class="alt" onclick="dec()">Decrypt</button><pre id="aes"></pre></div>
+<h2>Demo 3: Capability codes</h2>
+<p class="mut">Signed with HMAC-SHA256. The server only runs a statement if the code has the right scope, is not expired and is not tampered with.</p>
+<div class="card"><select id="sc"><option>users:read</option><option>users:write</option></select><button onclick="issue()">Issue code (scope: users:read)</button><button class="alt" onclick="verify(false)">Verify</button><button class="alt" onclick="verify(true)">Tamper, then verify</button><pre id="cap"></pre></div>
+<h2>Source code</h2><p class="mut">Tap a file name to open it. Repository name for GitHub: <code class="i">CodeAlpha_SQLInjectionDataLeakProtection</code></p>
+<details><summary>security.py</summary><pre><code>&quot;&quot;&quot;Security primitives: AES-256-GCM encryption, capability codes, input firewall.&quot;&quot;&quot;
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+
+# ---------------------------------------------------------------- keys
+def _load_master_key() -&gt; bytes:
+    raw = os.environ.get(&quot;APP_MASTER_KEY&quot;)
+    if raw:
+        key = base64.b64decode(raw)
+    else:  # development only: persist a random key so data survives restarts
+        path = &quot;.dev_master_key&quot;
+        if os.path.exists(path):
+            key = base64.b64decode(open(path).read())
+        else:
+            key = secrets.token_bytes(32)
+            open(path, &quot;w&quot;).write(base64.b64encode(key).decode())
+    if len(key) != 32:
+        raise ValueError(&quot;APP_MASTER_KEY must be 32 bytes (AES-256), base64 encoded&quot;)
+    return key
+
+
+def _subkey(master: bytes, label: bytes) -&gt; bytes:
+    return hmac.new(master, b&quot;codealpha-&quot; + label, hashlib.sha256).digest()
+
+
+class Vault:
+    &quot;&quot;&quot;Holds derived keys: one for AES, one for blind indexes, one for capability codes.&quot;&quot;&quot;
+
+    def __init__(self, master: bytes = None):
+        master = master or _load_master_key()
+        self._aes = AESGCM(_subkey(master, b&quot;aes256&quot;))
+        self._idx = _subkey(master, b&quot;index&quot;)
+        self._cap = _subkey(master, b&quot;capability&quot;)
+
+    # -- AES-256-GCM (authenticated encryption, random 96-bit nonce per value)
+    def encrypt(self, text: str) -&gt; str:
+        nonce = secrets.token_bytes(12)
+        return base64.b64encode(nonce + self._aes.encrypt(nonce, text.encode(), None)).decode()
+
+    def decrypt(self, blob: str) -&gt; str:
+        raw = base64.b64decode(blob)
+        return self._aes.decrypt(raw[:12], raw[12:], None).decode()
+
+    # -- blind index: lets us look up a username without storing it in plaintext
+    def blind_index(self, value: str) -&gt; str:
+        return hmac.new(self._idx, value.lower().encode(), hashlib.sha256).hexdigest()
+
+    # -- capability codes: signed, scoped, expiring tokens
+    def issue_capability(self, scopes, subject=0, ttl=900) -&gt; str:
+        body = {&quot;scopes&quot;: list(scopes), &quot;sub&quot;: subject, &quot;exp&quot;: int(time.time()) + ttl,
+                &quot;jti&quot;: secrets.token_hex(8)}
+        b = base64.urlsafe_b64encode(json.dumps(body).encode()).decode().rstrip(&quot;=&quot;)
+        sig = hmac.new(self._cap, b.encode(), hashlib.sha256).hexdigest()
+        return f&quot;{b}.{sig}&quot;
+
+    def verify_capability(self, token: str, scope: str) -&gt; dict:
+        try:
+            b, sig = token.split(&quot;.&quot;)
+            good = hmac.new(self._cap, b.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, good):
+                raise PermissionError(&quot;bad signature&quot;)
+            body = json.loads(base64.urlsafe_b64decode(b + &quot;=&quot; * (-len(b) % 4)))
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError(&quot;malformed capability code&quot;)
+        if body[&quot;exp&quot;] &lt; time.time():
+            raise PermissionError(&quot;capability code expired&quot;)
+        if scope not in body[&quot;scopes&quot;]:
+            raise PermissionError(f&quot;capability lacks scope &#x27;{scope}&#x27;&quot;)
+        return body
+
+
+# ---------------------------------------------------------------- passwords
+def hash_password(password: str) -&gt; str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return salt.hex() + &quot;$&quot; + dk.hex()
+
+
+def check_password(password: str, stored: str) -&gt; bool:
+    salt_hex, dk_hex = stored.split(&quot;$&quot;)
+    dk = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+    return hmac.compare_digest(dk.hex(), dk_hex)
+
+
+# ---------------------------------------------------------------- layer 1: input firewall
+SQLI_PATTERN = re.compile(
+    r&quot;(--|/\*|\*/|;|\bunion\b|\bselect\b|\binsert\b|\bupdate\b|\bdelete\b|\bdrop\b|\balter\b|&quot;
+    r&quot;\bexec\b|\bsleep\b|\bwaitfor\b|\bpragma\b|\battach\b|\bor\b\s+[&#x27;\&quot;\d\w]+\s*=\s*[&#x27;\&quot;\d\w]+|[&#x27;\&quot;`])&quot;,
+    re.IGNORECASE)
+USERNAME_RE = re.compile(r&quot;^[A-Za-z0-9_]{3,32}$&quot;)
+EMAIL_RE = re.compile(r&quot;^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$&quot;)
+PHONE_RE = re.compile(r&quot;^\+?[0-9]{7,15}$&quot;)
+
+
+class InputRejected(ValueError):
+    pass
+
+
+def looks_like_sqli(value: str) -&gt; bool:
+    return bool(SQLI_PATTERN.search(value))
+
+
+def check_username(v):
+    if not isinstance(v, str) or not USERNAME_RE.match(v):
+        raise InputRejected(&quot;username must be 3-32 letters, digits or underscore&quot;)
+    return v
+
+
+def check_email(v):
+    if not isinstance(v, str) or len(v) &gt; 254 or not EMAIL_RE.match(v):
+        raise InputRejected(&quot;invalid email&quot;)
+    return v
+
+
+def check_phone(v):
+    if not isinstance(v, str) or not PHONE_RE.match(v):
+        raise InputRejected(&quot;invalid phone&quot;)
+    return v
+
+
+def check_password_policy(v):
+    if not isinstance(v, str) or not 8 &lt;= len(v) &lt;= 128:
+        raise InputRejected(&quot;password must be 8-128 characters&quot;)
+    return v
+</code></pre></details>
+<details><summary>db.py</summary><pre><code>&quot;&quot;&quot;Layer 2: the ONLY gateway to the database. Clients never supply SQL.
+
+Every call names a pre-approved statement and must present a capability code that
+carries the scope for that statement. All values are bound as parameters (never
+concatenated), and &#x27;self&#x27; statements are locked to the user id inside the code.
+&quot;&quot;&quot;
+import sqlite3
+from datetime import datetime, timezone
+
+SCHEMA = &quot;&quot;&quot;
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username_idx TEXT NOT NULL UNIQUE,   -- HMAC blind index
+    username_enc TEXT NOT NULL,          -- AES-256-GCM
+    pw_enc TEXT NOT NULL,                -- scrypt hash, then AES-256-GCM
+    email_enc TEXT NOT NULL,             -- AES-256-GCM
+    phone_enc TEXT NOT NULL,             -- AES-256-GCM
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event TEXT NOT NULL, detail TEXT, ip TEXT, created_at TEXT NOT NULL
+);
+&quot;&quot;&quot;
+
+# name: (sql, required scope, user-bound?)
+STATEMENTS = {
+    &quot;create_user&quot;: (&quot;INSERT INTO users(username_idx,username_enc,pw_enc,email_enc,phone_enc,created_at)&quot;
+                    &quot; VALUES(?,?,?,?,?,?)&quot;, &quot;users:write&quot;, False),
+    &quot;find_for_login&quot;: (&quot;SELECT id,pw_enc FROM users WHERE username_idx=?&quot;, &quot;users:auth&quot;, False),
+    &quot;read_self&quot;: (&quot;SELECT username_enc,email_enc,phone_enc,created_at FROM users WHERE id=?&quot;,
+                  &quot;users:read&quot;, True),
+    &quot;log_event&quot;: (&quot;INSERT INTO audit_log(event,detail,ip,created_at) VALUES(?,?,?,?)&quot;, &quot;audit:write&quot;, False),
+    &quot;read_audit&quot;: (&quot;SELECT event,detail,ip,created_at FROM audit_log ORDER BY id DESC LIMIT 50&quot;,
+                   &quot;audit:read&quot;, False),
+}
+
+
+class SecureDB:
+    def __init__(self, path, vault):
+        self.path, self.vault = path, vault
+        with sqlite3.connect(path) as c:
+            c.executescript(SCHEMA)
+
+    def run(self, capability: str, name: str, params: tuple = ()):
+        if name not in STATEMENTS:
+            raise PermissionError(&quot;statement not allowed&quot;)
+        sql, scope, user_bound = STATEMENTS[name]
+        cap = self.vault.verify_capability(capability, scope)
+        if sql.count(&quot;?&quot;) != len(params):
+            raise ValueError(&quot;parameter count mismatch&quot;)
+        if user_bound and params[0] != cap[&quot;sub&quot;]:
+            raise PermissionError(&quot;capability is bound to a different user&quot;)
+        with sqlite3.connect(self.path) as c:
+            cur = c.execute(sql, params)
+            return cur.fetchall() if sql.lstrip().upper().startswith(&quot;SELECT&quot;) else cur.lastrowid
+
+    def log(self, event, detail=&quot;&quot;, ip=&quot;&quot;):
+        cap = self.vault.issue_capability([&quot;audit:write&quot;], ttl=10)
+        self.run(cap, &quot;log_event&quot;, (event, detail[:200], ip, datetime.now(timezone.utc).isoformat()))
+</code></pre></details>
+<details><summary>app.py</summary><pre><code>&quot;&quot;&quot;Secure user-data service with a double-layer defence against SQL injection.&quot;&quot;&quot;
+import os
+import time
+from datetime import datetime, timezone
+from functools import wraps
+
+from flask import Flask, g, jsonify, request
+
+import security as sec
+from db import SecureDB
+
+MAX_FAILS, LOCK_SECONDS = 5, 300
+
+
+def create_app(db_path=None, vault=None):
+    app = Flask(__name__)
+    vault = vault or sec.Vault()
+    db = SecureDB(db_path or os.environ.get(&quot;DB_PATH&quot;, &quot;secure.db&quot;), vault)
+    fails = {}  # (ip, username_idx) -&gt; (count, first_fail_time)
+
+    def internal(scope, ttl=10):
+        return vault.issue_capability([scope], ttl=ttl)
+
+    def blocked(e):
+        db.log(&quot;INPUT_BLOCKED&quot;, str(e), request.remote_addr or &quot;&quot;)
+        return jsonify(error=&quot;invalid input&quot;), 400
+
+    def require_capability(scope):
+        def deco(fn):
+            @wraps(fn)
+            def wrapper(*a, **kw):
+                token = request.headers.get(&quot;Authorization&quot;, &quot;&quot;).removeprefix(&quot;Bearer &quot;).strip()
+                try:
+                    g.cap = vault.verify_capability(token, scope)
+                    g.token = token
+                except PermissionError as e:
+                    db.log(&quot;CAPABILITY_DENIED&quot;, str(e), request.remote_addr or &quot;&quot;)
+                    return jsonify(error=&quot;access denied&quot;), 403
+                return fn(*a, **kw)
+            return wrapper
+        return deco
+
+    @app.post(&quot;/register&quot;)
+    def register():
+        d = request.get_json(silent=True) or {}
+        try:
+            u = sec.check_username(d.get(&quot;username&quot;))
+            e = sec.check_email(d.get(&quot;email&quot;))
+            p = sec.check_phone(d.get(&quot;phone&quot;))
+            pw = sec.check_password_policy(d.get(&quot;password&quot;))
+            if sec.looks_like_sqli(e):  # layer 1 pattern scan on remaining free-form fields
+                raise sec.InputRejected(&quot;suspicious email&quot;)
+        except sec.InputRejected as ex:
+            return blocked(ex)
+        try:
+            db.run(internal(&quot;users:write&quot;), &quot;create_user&quot;, (
+                vault.blind_index(u), vault.encrypt(u), vault.encrypt(sec.hash_password(pw)),
+                vault.encrypt(e), vault.encrypt(p), datetime.now(timezone.utc).isoformat()))
+        except Exception:
+            return jsonify(error=&quot;could not register (username may be taken)&quot;), 409
+        db.log(&quot;REGISTER&quot;, &quot;&quot;, request.remote_addr or &quot;&quot;)
+        return jsonify(message=&quot;registered&quot;), 201
+
+    @app.post(&quot;/login&quot;)
+    def login():
+        d = request.get_json(silent=True) or {}
+        ip = request.remote_addr or &quot;&quot;
+        try:
+            u = d.get(&quot;username&quot;)
+            if isinstance(u, str) and sec.looks_like_sqli(u):
+                raise sec.InputRejected(f&quot;SQLi pattern in username: {u[:40]!r}&quot;)
+            u = sec.check_username(u)
+            pw = sec.check_password_policy(d.get(&quot;password&quot;))
+        except sec.InputRejected as ex:
+            return blocked(ex)
+
+        idx = vault.blind_index(u)
+        count, first = fails.get((ip, idx), (0, 0))
+        if count &gt;= MAX_FAILS and time.time() - first &lt; LOCK_SECONDS:
+            return jsonify(error=&quot;too many attempts, try later&quot;), 429
+
+        rows = db.run(internal(&quot;users:auth&quot;), &quot;find_for_login&quot;, (idx,))
+        ok = bool(rows) and sec.check_password(pw, vault.decrypt(rows[0][1]))
+        if not ok:
+            fails[(ip, idx)] = (count + 1, first or time.time())
+            db.log(&quot;LOGIN_FAILED&quot;, &quot;&quot;, ip)
+            return jsonify(error=&quot;invalid credentials&quot;), 401
+        fails.pop((ip, idx), None)
+        token = vault.issue_capability([&quot;users:read&quot;], subject=rows[0][0], ttl=900)
+        db.log(&quot;LOGIN_OK&quot;, &quot;&quot;, ip)
+        return jsonify(capability_code=token, expires_in=900)
+
+    @app.get(&quot;/profile&quot;)
+    @require_capability(&quot;users:read&quot;)
+    def profile():
+        rows = db.run(g.token, &quot;read_self&quot;, (g.cap[&quot;sub&quot;],))
+        if not rows:
+            return jsonify(error=&quot;not found&quot;), 404
+        u, e, p, created = rows[0]
+        return jsonify(username=vault.decrypt(u), email=vault.decrypt(e),
+                       phone=vault.decrypt(p), created_at=created)
+
+    @app.get(&quot;/health&quot;)
+    def health():
+        return jsonify(status=&quot;ok&quot;)
+
+    return app
+
+
+if __name__ == &quot;__main__&quot;:
+    create_app().run(host=&quot;0.0.0.0&quot;, port=int(os.environ.get(&quot;PORT&quot;, 5000)))
+</code></pre></details>
+<details><summary>test_security.py</summary><pre><code>import os, sqlite3, tempfile, unittest
+import security as sec
+from app import create_app
+
+KEY = sec.Vault(master=b&quot;k&quot; * 32)
+ATTACKS = [&quot;admin&#x27; OR &#x27;1&#x27;=&#x27;1&quot;, &quot;admin&#x27;--&quot;, &quot;&#x27; UNION SELECT * FROM users--&quot;, &quot;x&#x27;; DROP TABLE users;--&quot;,
+           &quot;admin&#x27; OR 1=1 /*&quot;, &quot;1&#x27; AND SLEEP(5)#&quot;]
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), &quot;t.db&quot;)
+        self.c = create_app(self.path, KEY).test_client()
+        self.c.post(&quot;/register&quot;, json=dict(username=&quot;alice&quot;, password=&quot;S3cret!pass&quot;,
+                                           email=&quot;alice@corp.in&quot;, phone=&quot;+919876543210&quot;))
+
+    def login(self, u=&quot;alice&quot;, p=&quot;S3cret!pass&quot;):
+        return self.c.post(&quot;/login&quot;, json=dict(username=u, password=p))
+
+    def test_aes_roundtrip_and_randomness(self):
+        a, b = KEY.encrypt(&quot;hello&quot;), KEY.encrypt(&quot;hello&quot;)
+        self.assertNotEqual(a, b)
+        self.assertEqual(KEY.decrypt(a), &quot;hello&quot;)
+
+    def test_nothing_sensitive_in_plaintext_on_disk(self):
+        raw = open(self.path, &quot;rb&quot;).read()
+        for s in (b&quot;alice&quot;, b&quot;S3cret&quot;, b&quot;alice@corp.in&quot;, b&quot;9876543210&quot;):
+            self.assertNotIn(s, raw)
+
+    def test_login_and_profile(self):
+        r = self.login()
+        self.assertEqual(r.status_code, 200)
+        p = self.c.get(&quot;/profile&quot;, headers={&quot;Authorization&quot;: &quot;Bearer &quot; + r.get_json()[&quot;capability_code&quot;]})
+        self.assertEqual(p.get_json()[&quot;email&quot;], &quot;alice@corp.in&quot;)
+
+    def test_sqli_payloads_blocked_in_login(self):
+        for a in ATTACKS:
+            self.assertEqual(self.login(a, &quot;anything123&quot;).status_code, 400, a)
+            fresh = create_app(self.path, KEY).test_client()  # fresh lockout counter
+            r = fresh.post(&quot;/login&quot;, json=dict(username=&quot;alice&quot;, password=a + &quot;xxxx&quot;))
+            self.assertEqual(r.status_code, 401, a)  # password is only ever a bound parameter
+        n = sqlite3.connect(self.path).execute(&quot;SELECT COUNT(*) FROM users&quot;).fetchone()[0]
+        self.assertEqual(n, 1)  # table intact
+
+    def test_layer2_holds_even_if_layer1_bypassed(self):
+        rows = sec.Vault  # noqa
+        from db import SecureDB
+        db = SecureDB(self.path, KEY)
+        cap = KEY.issue_capability([&quot;users:auth&quot;], ttl=10)
+        self.assertEqual(db.run(cap, &quot;find_for_login&quot;, (&quot;alice&#x27; OR &#x27;1&#x27;=&#x27;1&quot;,)), [])  # treated as plain data
+
+    def test_capability_scope_expiry_tamper_and_user_binding(self):
+        from db import SecureDB
+        db = SecureDB(self.path, KEY)
+        with self.assertRaises(PermissionError):
+            db.run(KEY.issue_capability([&quot;users:read&quot;]), &quot;create_user&quot;, (&quot;a&quot;,) * 6)
+        with self.assertRaises(PermissionError):
+            db.run(KEY.issue_capability([&quot;users:read&quot;], ttl=-1), &quot;read_self&quot;, (1,))
+        good = KEY.issue_capability([&quot;users:read&quot;], subject=1)
+        with self.assertRaises(PermissionError):
+            db.run(good[:-2] + &quot;00&quot;, &quot;read_self&quot;, (1,))
+        with self.assertRaises(PermissionError):
+            db.run(good, &quot;read_self&quot;, (2,))  # other user&#x27;s row
+        with self.assertRaises(PermissionError):
+            db.run(good, &quot;DROP TABLE users&quot;, ())  # arbitrary SQL not accepted
+
+    def test_profile_requires_capability(self):
+        self.assertEqual(self.c.get(&quot;/profile&quot;).status_code, 403)
+
+    def test_lockout(self):
+        for _ in range(5):
+            self.login(p=&quot;wrongpass1&quot;)
+        self.assertEqual(self.login().status_code, 429)
+
+
+if __name__ == &quot;__main__&quot;:
+    unittest.main()
+</code></pre></details>
+<details><summary>demo_attack.py</summary><pre><code>&quot;&quot;&quot;Shows why SQL injection works on naive code, and that this project&#x27;s design stops it.&quot;&quot;&quot;
+import sqlite3
+import security as sec
+from db import SecureDB
+
+print(&quot;=== 1. VULNERABLE code (string concatenation) ===&quot;)
+c = sqlite3.connect(&quot;:memory:&quot;)
+c.execute(&quot;CREATE TABLE users(username TEXT, password TEXT)&quot;)
+c.execute(&quot;INSERT INTO users VALUES(&#x27;admin&#x27;,&#x27;topsecret&#x27;)&quot;)
+payload = &quot;&#x27; OR &#x27;1&#x27;=&#x27;1&quot;
+q = f&quot;SELECT * FROM users WHERE username=&#x27;{payload}&#x27; AND password=&#x27;{payload}&#x27;&quot;
+print(&quot;Query :&quot;, q)
+print(&quot;Result:&quot;, c.execute(q).fetchall(), &quot; &lt;-- attacker logged in / leaked data\n&quot;)
+
+print(&quot;=== 2. SECURE design (this project) ===&quot;)
+print(&quot;Layer 1 flags payload :&quot;, sec.looks_like_sqli(payload))
+vault = sec.Vault(master=b&quot;d&quot; * 32)
+db = SecureDB(&quot;:memory:&quot; if False else &quot;demo.db&quot;, vault)
+cap = vault.issue_capability([&quot;users:auth&quot;], ttl=10)
+print(&quot;Layer 2 (bypassing layer 1) :&quot;, db.run(cap, &quot;find_for_login&quot;, (payload,)), &quot; &lt;-- treated as data, no rows&quot;)
+try:
+    db.run(cap, &quot;create_user&quot;, (&quot;x&quot;,) * 6)
+except PermissionError as e:
+    print(&quot;Wrong-scope capability      :&quot;, e)
+</code></pre></details>
+<details><summary>requirements.txt</summary><pre><code>flask&gt;=3.0
+cryptography&gt;=42.0
+gunicorn&gt;=22.0
+</code></pre></details>
+<details><summary>Dockerfile</summary><pre><code>FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV PORT=8080
+CMD [&quot;sh&quot;,&quot;-c&quot;,&quot;gunicorn -b 0.0.0.0:${PORT} &#x27;app:create_app()&#x27;&quot;]
+</code></pre></details>
+<details><summary>README.md</summary><pre><code># CodeAlpha_SQLInjectionDataLeakProtection
+
+Cloud-deployable service that stores user data securely and blocks SQL-injection data leaks using a
+**double-layer protocol**, **AES-256-GCM** encryption and a **capability-code** mechanism.
+
+## Architecture
+```
+Client ─► Layer 1: Input firewall ─► Layer 2: Capability-gated SecureDB ─► Encrypted storage
+          (allow-lists + SQLi        (named prepared statements only,        (AES-256-GCM,
+           pattern detection,         signed scoped expiring code,            blind-index lookups)
+           lockout, audit log)        bound parameters, no raw SQL)
+```
+- **Layer 1 – Input firewall (`security.py`)**: strict allow-list validation (username/email/phone), SQLi pattern detection, brute-force lockout, every blocked attempt written to `audit_log`.
+- **Layer 2 – Capability-gated DB (`db.py`)**: clients never send SQL. The server only runs pre-approved statements, each needing an HMAC-signed **capability code** with the right scope (`users:read`, `users:write`, `users:auth`…), expiry, and for &quot;self&quot; queries a user id baked into the code (prevents reading other users&#x27; rows). All values are bound parameters.
+- **AES-256-GCM**: username, email, phone and the password hash are encrypted; usernames are looked up through an HMAC blind index. Plain data never touches the disk. Passwords are additionally hashed with scrypt *before* encryption (never store reversible passwords).
+- Lightweight: Flask + SQLite, runs on a small free-tier VM/container.
+
+## Run
+```bash
+pip install -r requirements.txt
+export APP_MASTER_KEY=$(python -c &quot;import os,base64;print(base64.b64encode(os.urandom(32)).decode())&quot;)
+python app.py                  # http://localhost:5000
+python test_security.py        # 8 tests incl. attack payloads
+python demo_attack.py          # vulnerable vs secure comparison (great for your video)
+```
+Keep `APP_MASTER_KEY` in a secret manager (AWS Secrets Manager / Azure Key Vault / GCP Secret Manager); losing it makes data unreadable.
+
+## API
+```bash
+curl -X POST :5000/register -H &quot;Content-Type: application/json&quot; -d &#x27;{&quot;username&quot;:&quot;alice&quot;,&quot;password&quot;:&quot;S3cret!pass&quot;,&quot;email&quot;:&quot;alice@corp.in&quot;,&quot;phone&quot;:&quot;+919876543210&quot;}&#x27;
+curl -X POST :5000/login    -H &quot;Content-Type: application/json&quot; -d &#x27;{&quot;username&quot;:&quot;alice&quot;,&quot;password&quot;:&quot;S3cret!pass&quot;}&#x27;   # returns capability_code
+curl :5000/profile -H &quot;Authorization: Bearer &lt;capability_code&gt;&quot;
+curl -X POST :5000/login -H &quot;Content-Type: application/json&quot; -d &quot;{\&quot;username\&quot;:\&quot;admin&#x27; OR &#x27;1&#x27;=&#x27;1\&quot;,\&quot;password\&quot;:\&quot;x12345678\&quot;}&quot;   # 400 blocked
+```
+
+## Deploy
+`docker build -t secure-sql . &amp;&amp; docker run -p 8080:8080 -e APP_MASTER_KEY=... secure-sql`, then host on AWS (Elastic Beanstalk / App Runner), Azure App Service or Google Cloud Run. Put it behind HTTPS (the cloud load balancer does this) and mount a volume for `secure.db`.
+</code></pre></details>
+
+<p class="mut" style="margin-top:28px">CodeAlpha Cloud Computing Internship · browser demo above mirrors the Python logic in this project.</p>
+<script>
+const $=id=>document.getElementById(id);const te=new TextEncoder(),td=new TextDecoder();
+const b64=u=>btoa(String.fromCharCode(...u)),unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const SQLI=/(--|\/\*|\*\/|;|\bunion\b|\bselect\b|\binsert\b|\bupdate\b|\bdelete\b|\bdrop\b|\bsleep\b|\bor\b\s+['"\d\w]+\s*=\s*['"\d\w]+|['"`])/i;
+function setp(v){$("u").value=v}
+function attack(){const u=$("u").value,p=$("pw").value;
+ const q=`SELECT * FROM users WHERE username='${u}' AND password='${p}'`;
+ const hit=/'\s*or\s*'?\w+'?\s*=\s*'?\w+/i.test(u+p)||/'\s*(--|#)/.test(u)||/union\s+select/i.test(u);
+ let v=q+"\n\n";
+ if(hit)v+="RESULT: attacker is logged in as admin\nALL ROWS LEAKED (admin / topsecret ...)";
+ else if(u==="admin"&&p==="topsecret")v+="RESULT: legitimate login";else v+="RESULT: no match";
+ $("v").textContent=v;
+ let s="Layer 1 (input firewall): ";
+ if(SQLI.test(u)){s+="BLOCKED\nPattern detected in username.\nRequest rejected (400) and written to audit log.\nDatabase never touched."}
+ else{s+="passed\nLayer 2 (capability-gated DB):\nWHERE username_idx = ?   [bound as data]\nparam = HMAC('"+u+"')\nRESULT: "+(u==="admin"?"user found, password checked with scrypt":"0 rows, invalid credentials")}
+ $("s").textContent=s}
+let key;async function getKey(){return key||(key=await crypto.subtle.generateKey({name:"AES-GCM",length:256},true,["encrypt","decrypt"]))}
+let ct;
+async function enc(){const k=await getKey(),iv=crypto.getRandomValues(new Uint8Array(12));
+ const c=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv},k,te.encode($("pt").value)));
+ ct=new Uint8Array([...iv,...c]);$("aes").textContent="Algorithm: AES-256-GCM (random 96-bit nonce)\nStored value (base64):\n"+b64(ct)}
+async function dec(){if(!ct)return $("aes").textContent="Encrypt something first.";
+ const k=await getKey();try{const m=await crypto.subtle.decrypt({name:"AES-GCM",iv:ct.slice(0,12)},k,ct.slice(12));$("aes").textContent+="\n\nDecrypted: "+td.decode(m)}catch(e){$("aes").textContent+="\n\nDecryption failed"}}
+let hk,tok;async function hmac(s){hk=hk||await crypto.subtle.importKey("raw",crypto.getRandomValues(new Uint8Array(32)),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+ return[...new Uint8Array(await crypto.subtle.sign("HMAC",hk,te.encode(s)))].map(x=>x.toString(16).padStart(2,"0")).join("")}
+async function issue(){const body={scopes:["users:read"],sub:1,exp:Math.floor(Date.now()/1000)+900};
+ const b=btoa(JSON.stringify(body)).replace(/=+$/,"");tok=b+"."+await hmac(b);
+ $("cap").textContent="Issued for scope users:read, expires in 15 min:\n"+tok}
+async function verify(tamper){if(!tok)return $("cap").textContent="Issue a code first.";
+ let t=tok;if(tamper){const[b,s]=t.split(".");t=b.slice(0,-2)+(b.slice(-2)==="AA"?"BB":"AA")+"."+s}
+ const[b,s]=t.split(".");const ok=s===await hmac(b);const need=$("sc").value;let r;
+ if(!ok)r="DENIED: bad signature (code was tampered with)";
+ else{const body=JSON.parse(atob(b));r=body.scopes.includes(need)?"ALLOWED: signature valid, scope "+need+" granted":"DENIED: code lacks scope "+need}
+ $("cap").textContent=(tamper?"[tampered]\n":"")+r}
+attack();
+</script></body></html>
